@@ -3479,3 +3479,107 @@ func TestDownsampleCustomBucketHistogramsThroughBlock(t *testing.T) {
 	testutil.Ok(t, err)
 	verifyBlock(t, id1h.String(), ResLevel2)
 }
+
+// clientZeroThreshold is client_golang's DefNativeHistogramZeroThreshold.
+const clientZeroThreshold = 2.938735877055719e-39
+
+// emptyThenRealSeries returns 5 samples before a gap, an empty histogram with
+// the given zero threshold alone in its 5m window, and 60 samples after a
+// counter reset, like Tempo's metrics generator writes since 2.10.
+func emptyThenRealSeries(zeroThreshold float64) (before []sample, empty sample, after []sample) {
+	start := 10 * ResLevel1
+	exp := func(t int64, c float64) sample {
+		return sample{t: t, fh: &histogram.FloatHistogram{
+			Schema:          3,
+			ZeroThreshold:   clientZeroThreshold,
+			Count:           3 * c,
+			Sum:             4 * c,
+			PositiveSpans:   []histogram.Span{{Offset: 2, Length: 2}},
+			PositiveBuckets: []float64{c, 2 * c},
+		}}
+	}
+	for i := int64(0); i < 5; i++ {
+		before = append(before, exp(start-2*ResLevel1+i*15_000, float64(i+1)))
+	}
+	for i := int64(0); i < 60; i++ {
+		after = append(after, exp(start+15_000+i*15_000, float64(i+1)))
+	}
+	return before, sample{t: start - 1000, fh: &histogram.FloatHistogram{Schema: 3, ZeroThreshold: zeroThreshold}}, after
+}
+
+func aggrChunkBytes(t *testing.T, chks []chunks.Meta) (out [][]byte) {
+	t.Helper()
+	for _, c := range chks {
+		out = append(out, append([]byte(nil), c.Chunk.Bytes()...))
+	}
+	return out
+}
+
+// TestDownsampleEmptyHistogramZeroThreshold verifies that an empty exponential
+// histogram without a zero threshold downsamples to the same bytes as one that
+// carries the threshold of its series, wherever it falls.
+func TestDownsampleEmptyHistogramZeroThreshold(t *testing.T) {
+	series := func(zeroThreshold float64) map[string][]sample {
+		before, empty, after := emptyThenRealSeries(zeroThreshold)
+		return map[string][]sample{
+			"first":  append([]sample{empty}, after...),
+			"middle": append(append(append([]sample{}, before...), empty), after...),
+			"last":   append(append([]sample{}, before...), empty),
+		}
+	}
+	want := series(clientZeroThreshold)
+	for name, data := range series(0) {
+		t.Run(name, func(t *testing.T) {
+			chks, err := DownsampleRaw(data, ResLevel1)
+			testutil.Ok(t, err)
+			wantChks, err := DownsampleRaw(want[name], ResLevel1)
+			testutil.Ok(t, err)
+
+			testutil.Equals(t, 1, len(chks))
+			testutil.Equals(t, aggrChunkBytes(t, wantChks), aggrChunkBytes(t, chks))
+			testutil.Equals(t, len(data), nhcbTotalCount(t, chks))
+			for _, s := range data {
+				if s.fh.Count == 0 {
+					testutil.Equals(t, 0.0, s.fh.ZeroThreshold)
+				}
+			}
+		})
+	}
+}
+
+// TestDownsampleEmptyHistogramZeroThresholdResLevel2 verifies the 5m to 1h pass
+// when the empty histogram ends one block and the next block holds the rest.
+func TestDownsampleEmptyHistogramZeroThresholdResLevel2(t *testing.T) {
+	downsample := func(zeroThreshold float64) []chunks.Meta {
+		_, empty, after := emptyThenRealSeries(zeroThreshold)
+		empty.t = ResLevel2 - 1000
+		for i := range after {
+			after[i].t += ResLevel2
+		}
+		var aggr []*AggrChunk
+		for _, data := range [][]sample{{empty}, after} {
+			chks, err := DownsampleRaw(data, ResLevel1)
+			testutil.Ok(t, err)
+			for _, c := range chks {
+				aggr = append(aggr, c.Chunk.(*AggrChunk))
+			}
+		}
+		chks, err := downsampleHistogramAggrBatch(aggr, nil, ResLevel2)
+		testutil.Ok(t, err)
+		testutil.Equals(t, len(after)+1, nhcbTotalCount(t, chks))
+		return chks
+	}
+	testutil.Equals(t, aggrChunkBytes(t, downsample(clientZeroThreshold)), aggrChunkBytes(t, downsample(0)))
+}
+
+// TestDownsampleZeroThresholdChange verifies that a zero threshold changing
+// between histograms with observations still fails instead of losing samples.
+func TestDownsampleZeroThresholdChange(t *testing.T) {
+	_, _, data := emptyThenRealSeries(0)
+	for i := range data[:30] {
+		data[i].fh.ZeroThreshold = 0
+	}
+	_, err := DownsampleRaw(data, ResLevel1)
+	testutil.NotOk(t, err)
+	testutil.Assert(t, strings.Contains(err.Error(), "unexpected chunk cut"), "unexpected error: %v", err)
+}
