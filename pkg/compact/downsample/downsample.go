@@ -500,6 +500,54 @@ func minSchema(streams ...[]sample) int32 {
 	return schema
 }
 
+// alignEmptyZeroThresholds returns the samples with every empty exponential
+// histogram that has no zero threshold carrying the threshold of the next
+// histogram, or of the previous one at the end. An empty histogram has no
+// observations, so its threshold holds no information, but a chunk only takes
+// histograms with one threshold.
+func alignEmptyZeroThresholds(in []sample) []sample {
+	isExponential := func(s sample) bool {
+		return s.fh != nil && !s.fh.UsesCustomBuckets() && !value.IsStaleNaN(s.fh.Sum)
+	}
+	isEmpty := func(fh *histogram.FloatHistogram) bool {
+		return fh.ZeroThreshold == 0 && fh.Count == 0 && fh.ZeroCount == 0 &&
+			len(fh.PositiveBuckets) == 0 && len(fh.NegativeBuckets) == 0
+	}
+
+	out := in
+	align := func(i int, threshold float64) {
+		if threshold == 0 {
+			return
+		}
+		if &out[0] == &in[0] {
+			out = append([]sample(nil), in...)
+		}
+		out[i].fh = in[i].fh.Copy()
+		out[i].fh.ZeroThreshold = threshold
+	}
+
+	last := 0.0
+	pending := 0 // Start of the samples not yet matched with a later histogram.
+	for i, s := range in {
+		if !isExponential(s) || isEmpty(s.fh) {
+			continue
+		}
+		last = s.fh.ZeroThreshold
+		for ; pending < i; pending++ {
+			if isExponential(in[pending]) {
+				align(pending, last)
+			}
+		}
+		pending = i + 1
+	}
+	for ; pending < len(in); pending++ {
+		if isExponential(in[pending]) {
+			align(pending, last)
+		}
+	}
+	return out
+}
+
 // commonCustomLayout returns the intersection of the custom bucket bounds of
 // all custom-buckets histograms in the batch, and whether every custom
 // histogram already uses that exact layout. The intersection is the finest
@@ -694,6 +742,8 @@ func downsampleFloatBatch(batch []sample, resolution int64) ([]chunks.Meta, erro
 }
 
 func downsampleHistogramBatch(batch []sample, resolution int64) ([]chunks.Meta, error) {
+	batch = alignEmptyZeroThresholds(batch)
+
 	// Window-first: partition into output windows, reduce each window's
 	// custom histograms to that window's common layout, then group windows
 	// into maximal segments of append-compatible emitted layouts. Each
@@ -1220,6 +1270,7 @@ func downsampleHistogramAggrBatch(chks []*AggrChunk, _ *[]sample, resolution int
 	if len(counter) == 0 && len(sum) == 0 {
 		return nil, nil
 	}
+	counter, sum = alignEmptyZeroThresholds(counter), alignEmptyZeroThresholds(sum)
 	windows, err := planHistogramAggrWindows(counter, sum, count, resolution)
 	if err != nil {
 		return nil, err

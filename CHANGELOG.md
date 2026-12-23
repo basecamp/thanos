@@ -13,6 +13,7 @@ We use *breaking :warning:* to mark changes that are not backward compatible (re
 ### Fixed
 
 - [#1](https://github.com/basecamp/thanos/pull/1) Compact: support downsampling native histograms with changing custom bucket layouts. Fixes panic `unexpected error: cannot apply this operation on custom buckets histograms with different custom bounds`.
+- [#6](https://github.com/basecamp/thanos/pull/6) Compact: support downsampling exponential native histograms that hold an empty sample without a zero threshold. Fixes error `unexpected chunk cut`.
 
 ### Added
 
